@@ -27,7 +27,7 @@ class RuGPT3Generator:
         self.model.eval()
         logger.info("Модель успешно загружена.")
 
-    def generate(self, prompt: str, max_new_tokens: int = 100) -> str:
+    def generate(self, prompt: str, max_new_tokens: int = 80) -> str:
         """
         Генерация текста по промпту.
         :param prompt: входной текст (например, "Сделай гороскоп для Овен на 26.02.2026")
@@ -40,7 +40,7 @@ class RuGPT3Generator:
                 prompt,
                 return_tensors="pt",
                 truncation=True,
-                max_length=512  # ограничиваем длину истории, чтобы не выйти за контекст модели
+                max_length=400  # ограничиваем длину истории, чтобы не выйти за контекст модели
             ).to(self.device)
 
             # Генерация
@@ -50,8 +50,8 @@ class RuGPT3Generator:
                     attention_mask=inputs["attention_mask"],
                     max_new_tokens=max_new_tokens,
                     do_sample=True,  # включаем семплинг для разнообразия
-                    temperature=0.7,  # температура (чем выше, тем креативнее)
-                    top_p=0.6,  # nucleus sampling
+                    temperature=0.8,  # температура (чем выше, тем креативнее)
+                    top_p=0.8,  # nucleus sampling
                     pad_token_id=self.tokenizer.pad_token_id,
                     eos_token_id=self.tokenizer.eos_token_id,
                     no_repeat_ngram_size=3,  # избегаем повторов фраз
