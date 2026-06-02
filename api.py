@@ -1,5 +1,6 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+from contextlib import asynccontextmanager
 import asyncio
 from model_loader import RuGPT3Generator
 import logging
@@ -7,7 +8,7 @@ import logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="RuGPT3 API")
+# app = FastAPI(title="RuGPT3 API")
 
 # Глобальная переменная для модели (загружается при старте)
 generator = None
@@ -19,14 +20,26 @@ class GenerateRequest(BaseModel):
 class GenerateResponse(BaseModel):
     response: str
 
-@app.on_event("startup")
-async def load_model():
-    """Загружаем модель при старте сервера"""
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     global generator
     logger.info("Инициализация модели...")
-    # Здесь можно указать другую модель, если нужно
     generator = RuGPT3Generator(model_name="ai-forever/rugpt3small_based_on_gpt2")
-    logger.info("Модель готова к работе.")
+    logger.info("Модель готова к работе")
+    yield
+    logger.info("Завершение работы")
+    generator = None
+
+app = FastAPI(title="RuGPT3 API", lifespan=lifespan)
+
+# @app.on_event("startup")
+# async def load_model():
+#     """Загружаем модель при старте сервера"""
+#     global generator
+#     logger.info("Инициализация модели...")
+#     # Здесь можно указать другую модель, если нужно
+#     generator = RuGPT3Generator(model_name="ai-forever/rugpt3small_based_on_gpt2")
+#     logger.info("Модель готова к работе.")
 
 @app.post("/generate", response_model=GenerateResponse)
 async def generate_text(request: GenerateRequest):
@@ -53,12 +66,12 @@ async def generate_text(request: GenerateRequest):
 async def health():
     return {"status": "ok"}
 
-if __name__ == '__api__':
+if __name__ == '__main__':
     try:
         # asyncio.run(main())
         import uvicorn
         uvicorn.run(
-            "main:app",
+            "api:app",
             host="0.0.0.0",
             port=8080,
             reload=True,
