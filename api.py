@@ -15,7 +15,7 @@ generator = None
 
 class GenerateRequest(BaseModel):
     prompt: str
-    max_tokens: int = 100  # примерно 3-4 предложения
+    max_tokens: int = 200  # примерно 3-4 предложения
 
 class GenerateResponse(BaseModel):
     response: str
