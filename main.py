@@ -1,9 +1,8 @@
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from contextlib import asynccontextmanager
-import asyncio
 from model_loader import RuGPT3Generator
-import logging
+import asyncio, logging
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -15,7 +14,10 @@ generator = None
 
 class GenerateRequest(BaseModel):
     prompt: str
-    max_tokens: int = 200  # примерно 3-4 предложения
+    max_tokens: int = 280  # примерно 3-4 предложения
+    temperature: float= 0.85
+    top_p: float = 0.92
+    top_k: int = 50
 
 class GenerateResponse(BaseModel):
     response: str
@@ -32,15 +34,6 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="RuGPT3 API", lifespan=lifespan)
 
-# @app.on_event("startup")
-# async def load_model():
-#     """Загружаем модель при старте сервера"""
-#     global generator
-#     logger.info("Инициализация модели...")
-#     # Здесь можно указать другую модель, если нужно
-#     generator = RuGPT3Generator(model_name="ai-forever/rugpt3small_based_on_gpt2")
-#     logger.info("Модель готова к работе.")
-
 @app.post("/generate", response_model=GenerateResponse)
 async def generate_text(request: GenerateRequest):
     """
@@ -55,11 +48,16 @@ async def generate_text(request: GenerateRequest):
         result = await asyncio.to_thread(
             generator.generate,
             prompt=request.prompt,
-            max_new_tokens=request.max_tokens
+            max_new_tokens=request.max_tokens,
+	    temperature=request.temperature,
+	    top_p=request.top_p,
+	    top_k=request.top_k
         )
         return GenerateResponse(response=result)
+
     except Exception as e:
         logger.error(f"Ошибка при генерации: {e}")
+
         raise HTTPException(status_code=500, detail="Внутренняя ошибка сервера")
 
 @app.get("/health")
@@ -71,7 +69,7 @@ if __name__ == '__main__':
         # asyncio.run(main())
         import uvicorn
         uvicorn.run(
-            "api:app",
+            "main:app",
             host="0.0.0.0",
             port=8080,
             reload=True,
