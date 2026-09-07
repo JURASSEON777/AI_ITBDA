@@ -1,45 +1,48 @@
-import torch, re, logging
+import logging
+import re
+
+import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-
 class RuGPT3Generator:
     def __init__(
-	self,
-	model_name: str = "ai-forever/rugpt3small_based_on_gpt2"
+        self,
+        model_name: str = "ai-forever/rugpt3small_based_on_gpt2"
     ):
         """
-        Инициализация модели и токенизатора.
-        Модель загружается один раз и работает на CPU.
+        Загружает модель и токенизатор один раз.
+        Модель работает на CPU.
         """
 
         logger.info(f"Загрузка модели {model_name}...")
+
         self.device = torch.device("cpu")
 
-        # Токенизатор
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        # Устанавливаем pad_token, если его нет (для генерации)
+
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-        # Модель
         self.model = AutoModelForCausalLM.from_pretrained(model_name)
+
         self.model.to(self.device)
         self.model.eval()
+
         logger.info("Модель успешно загружена.")
 
     def generate(
-	self,
-	prompt: str,
-	max_new_tokens: int = 280,
-	temperature: float = 0.85,
-	top_p: float = 0.92,
-	top_k: int = 50
+        self,
+        prompt: str,
+        max_new_tokens: int = 280,
+        temperature: float = 0.85,
+        top_p: float = 0.92,
+        top_k: int = 50
     ) -> str:
         """
-        Генерация текста по промпту.
+        Генерирует текст по переданному prompt.
         """
 
         try:
@@ -54,101 +57,113 @@ class RuGPT3Generator:
                 outputs = self.model.generate(
                     input_ids=inputs["input_ids"],
                     attention_mask=inputs["attention_mask"],
+
                     max_new_tokens=max_new_tokens,
 
-		    do_sample=True,
-		    temperature=temperature,
-		    top_p=top_p,
-		    top_k=top_k,
+                    do_sample=True,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
 
-                    repetition_penalty=1.15,  # лёгкий штраф за повторы
-                    no_repeat_ngram_size=4,  # не повторяем длинные фразы
+                    repetition_penalty=1.15,
+                    no_repeat_ngram_size=4,
 
                     pad_token_id=self.tokenizer.pad_token_id,
                     eos_token_id=self.tokenizer.eos_token_id,
                 )
 
-            # Декодируем только новые токены (без промпта)
-            generated_ids = outputs[0][inputs["input_ids"].shape[1]:]
-            generated_text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
+            generated_ids = outputs[0][
+                inputs["input_ids"].shape[1]:
+            ]
+
+            generated_text = self.tokenizer.decode(
+                generated_ids,
+                skip_special_tokens=True
+            )
+
             text = generated_text.strip()
 
-	    text = self._clean_text(text)
+            text = self._clean_text(text)
 
-	    return text or "Не удалось сгенерировать подходящий гороскоп
+            return text or "Не удалось сгенерировать подходящий гороскоп."
 
-	except Exception as e:
-		logger.error(f"Ошибка генерации: {e}", exc_info=True)
-		return "Не удалось сгенерировать подходящий гороскоп"
-
-
+        except Exception as e:
+            logger.error(f"Ошибка генерации: {e}", exc_info=True)
+            return "Извините, не удалось сгенерировать ответ."
 
     @staticmethod
     def _clean_text(text: str) -> str:
-	text=text.strip()
-	forbidden_headers=[
-	    "Гороскоп:",
-	    "Текст гороскопа:",
-	    "Ответ:",
-	    "Цели:",
-	    "Герои:",
-	    "План:",
-	    "Выводы:",
-	]
+        """
+        Очищает ответ модели от служебного мусора.
+        """
 
-	for header in forbidden_headers:
-	    if text.startswith(header):
-		text = text[len(header):].strip()
+        text = text.strip()
 
-	lines = []
+        forbidden_headers = [
+            "Гороскоп:",
+            "Текст гороскопа:",
+            "Ответ:",
+            "Цели:",
+            "Герои:",
+            "План:",
+            "Выводы:",
+        ]
 
-	for line in text.splitlines():
-	    line=line.strip()
+        for header in forbidden_headers:
+            if text.startswith(header):
+                text = text[len(header):].strip()
 
-	    if not line:
-		continue
+        lines = []
 
-	    if line.startswith(("-", "*", ".")):
-		line=line[1:].strip()
+        for line in text.splitlines():
+            line = line.strip()
 
-	    if line:
-		lines.append(line)
+            if not line:
+                continue
 
-	text="\n".join(lines).strip()
+            if line.startswith(("-", "*", "•")):
+                line = line[1:].strip()
 
-	paragraphs = [
-	    para.strip()
-	    for para in re.split(r"\n\s*\n", text)
-	    in para.strip()
-	]
+            if line:
+                lines.append(line)
 
-	if len(paragraphs) >= 2:
-	    return "\n\n".join(paragraphs[:2])
+        text = "\n".join(lines).strip()
 
-	sentences = re.split(
-	    r"(?<=[.!?])\s+",
-	    text
-	)
+        paragraphs = [
+            paragraph.strip()
+            for paragraph in re.split(r"\n\s*\n", text)
+            if paragraph.strip()
+        ]
 
-	sentences = [
-	    sentence.strip()
-	    for sentence in sentences
-	    if sentence.strip()
-	]
+        if len(paragraphs) >= 2:
+            return "\n\n".join(paragraphs[:2])
 
+        sentences = re.split(
+            r"(?<=[.!?])\s+",
+            text
+        )
 
-	if len(sentences) >= 6:
-	    middle = len(sentences) // 2
+        sentences = [
+            sentence.strip()
+            for sentence in sentences
+            if sentence.strip()
+        ]
 
-	    frst_para=" ".join(
-		sentences[:middle]
-	    )
+        if len(sentences) >= 6:
+            middle = len(sentences) // 2
 
-	    scnd_para=" ".join(
-		sentences[middle:]
-	    )
+            first_paragraph = " ".join(
+                sentences[:middle]
+            )
 
-	    return (
-		frst_para + "\n\n" + scnd_para
-	    )
-	return text
+            second_paragraph = " ".join(
+                sentences[middle:]
+            )
+
+            return (
+                first_paragraph
+                + "\n\n"
+                + second_paragraph
+            )
+
+        return text
