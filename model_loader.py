@@ -1,32 +1,41 @@
 import hashlib
 import html
 import logging
+import os
 import re
 from collections import Counter
 from datetime import datetime
+from pathlib import Path
 
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from llama_cpp import Llama
 
 logger = logging.getLogger(__name__)
 
 
 class RuGPT3Generator:
-    def __init__(self, model_name: str = "Qwen/Qwen2.5-1.5B-Instruct"):
-        logger.info("Загрузка модели %s...", model_name)
-        self.device = torch.device("cpu")
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.tokenizer.truncation_side = "left"
-        if self.tokenizer.pad_token is None:
-            self.tokenizer.pad_token = self.tokenizer.eos_token
-
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_name,
-            torch_dtype=torch.float16,
+    def __init__(self, model_path: str | None = None):
+        default_path = (
+            Path(__file__).resolve().parent.parent
+            / "models/qwen2.5-1.5b-instruct-q4_k_m.gguf"
         )
-        self.model.to(self.device)
-        self.model.eval()
-        self.max_context = int(getattr(self.model.config, "n_positions", 1024))
+        path = Path(model_path or os.getenv(
+            "MODEL_PATH",
+            str(default_path),
+        ))
+        if not path.is_file():
+            raise FileNotFoundError(f"GGUF model not found: {path}")
+        threads = max(1, int(os.getenv("MODEL_THREADS", "4")))
+        logger.info("Загрузка GGUF-модели %s (%s потоков)...", path, threads)
+        self.model = Llama(
+            model_path=str(path),
+            n_ctx=2048,
+            n_threads=threads,
+            n_threads_batch=threads,
+            n_batch=256,
+            use_mmap=True,
+            use_mlock=False,
+            verbose=False,
+        )
         logger.info("Модель успешно загружена")
 
     def generate(
@@ -48,46 +57,40 @@ class RuGPT3Generator:
             {
                 "role": "system",
                 "content": (
-                    "Ты пишешь сюрреалистические абсурдные гороскопы на русском языке. "
-                    "Строго выполняй формат. Максимизируй нелепость и сумбур, сохраняя "
-                    "грамматику и законченность. Не используй готовые цитаты, списки, "
-                    "заголовки или сведения о реальных людях. Не пиши обычные советы "
-                    "про карьеру, успех, цели, саморазвитие или отношения."
+                    "Пиши только абсурдный русский гороскоп, обращаясь к читателю на «вы». "
+                    "Каждое событие должно быть физически невозможным и смешным. Запрещены "
+                    "реальная астрология, обычный рассказ, рассказчик «я», бытовые советы, "
+                    "объяснения, заголовки и списки. Текст должен иметь законченный финал."
                 ),
             },
             {
                 "role": "user",
                 "content": (
-                    f"Создай уникальный гороскоп для знака {sign} на {date}. Напиши ровно "
-                    "семь законченных предложений. Текст должен быть единым и связным, но "
-                    "каждое предложение обязано соединять причинной связью минимум три "
-                    "семантически несовместимых конкретных предмета, существа, места или "
-                    "физических явления. Причины должны быть заведомо невозможными и комично "
-                    "бессмысленными. Не объясняй метафоры, не возвращайся к нормальной логике, "
-                    "не повторяй формулировки и не упоминай другие знаки. Верни только текст."
+                    f"Для знака {sign} на {date} придумай ровно семь коротких предложений. "
+                    "В каждом соединяй три случайных несовместимых объекта невозможной "
+                    "причиной через «потому что», «из-за» или «поэтому». Все семь предложений "
+                    "образуют одну сумбурную историю и обращаются к читателю на «вы». "
+                    "Не называй дату, день недели и знаки. Выведи только новый текст."
                 ),
             },
         ]
-        model_prompt = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
 
         candidates: list[str] = []
         # Seed зависит только от даты и знака. Повтор той же пары воспроизводим,
         # изменение любого параметра полностью меняет последовательность сэмплирования.
         for attempt in range(2):
-            torch.manual_seed(seed + attempt)
             candidates.extend(self._sample_candidates(
-                model_prompt=model_prompt,
+                messages=messages,
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
                 top_p=top_p,
+                seed=seed + attempt,
                 top_k=top_k,
             ))
             if any(
-                len(self._sentences(text)) >= 6 and self._sign_consistent(text, sign)
+                len(self._sentences(text)) >= 6
+                and self._sign_consistent(text, sign)
+                and self._quality_score(text) >= 15
                 for text in candidates
             ):
                 break
@@ -107,39 +110,26 @@ class RuGPT3Generator:
 
     def _sample_candidates(
         self,
-        model_prompt: str,
+        messages: list[dict[str, str]],
         max_new_tokens: int,
         temperature: float,
         top_p: float,
         top_k: int,
+        seed: int,
     ) -> list[str]:
-        input_limit = max(64, self.max_context - max_new_tokens)
-        inputs = self.tokenizer(
-            model_prompt,
-            return_tensors="pt",
-            truncation=True,
-            max_length=input_limit,
-        ).to(self.device)
-        with torch.inference_mode():
-            outputs = self.model.generate(
-                **inputs,
-                max_new_tokens=max_new_tokens,
-                do_sample=True,
-                temperature=temperature,
-                top_p=top_p,
-                top_k=top_k,
-                repetition_penalty=1.16,
-                no_repeat_ngram_size=4,
-                num_return_sequences=1,
-                pad_token_id=self.tokenizer.pad_token_id,
-                eos_token_id=self.tokenizer.eos_token_id,
-            )
-
-        prompt_size = inputs["input_ids"].shape[1]
-        return [
-            self._clean_text(self.tokenizer.decode(row[prompt_size:], skip_special_tokens=True))
-            for row in outputs
-        ]
+        result = self.model.create_chat_completion(
+            messages=messages,
+            max_tokens=max_new_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            repeat_penalty=1.16,
+            seed=seed,
+        )
+        content = result["choices"][0]["message"]["content"]
+        if not isinstance(content, str):
+            raise RuntimeError("Модель вернула ответ неизвестного формата")
+        return [self._clean_text(content)]
 
     @staticmethod
     def _seed(sign: str, date: str) -> int:
@@ -227,11 +217,17 @@ class RuGPT3Generator:
         if not words:
             return -100
         repeated = sum(count - 1 for count in Counter(words).values() if count > 2)
-        score = 12 - abs(7 - len(sentences)) * 2 - repeated * 0.15
+        lowered = text.lower()
+        causal_count = sum(lowered.count(marker) for marker in (
+            "потому что", "из-за", "поэтому",
+        ))
+        score = 12 + causal_count * 1.5 - abs(7 - len(sentences)) * 2 - repeated * 0.15
         if len(set(words)) / len(words) < 0.55:
             score -= 4
-        if any(marker in text.lower() for marker in (
+        if any(marker in lowered for marker in (
             "родился", "окончил", "институт", "биография", "список литературы",
+            "понедель", "планет", "кредит", "работ", "деньг", "здоров",
+            "отношен", "я был", "я вышел",
         )):
-            score -= 8
+            score -= 12
         return score
