@@ -1,8 +1,9 @@
+import hashlib
+import html
 import logging
 import re
-import hashlib
-import random
 from collections import Counter
+from datetime import datetime
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -11,76 +12,163 @@ logger = logging.getLogger(__name__)
 
 
 class RuGPT3Generator:
-    def __init__(self, model_name: str = "ai-forever/rugpt3small_based_on_gpt2"):
+    def __init__(self, model_name: str = "Qwen/Qwen2.5-1.5B-Instruct"):
         logger.info("Загрузка модели %s...", model_name)
         self.device = torch.device("cpu")
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.tokenizer.truncation_side = "left"
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
-        self.model = AutoModelForCausalLM.from_pretrained(model_name)
+
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            torch_dtype=torch.float16,
+        )
         self.model.to(self.device)
         self.model.eval()
         self.max_context = int(getattr(self.model.config, "n_positions", 1024))
         logger.info("Модель успешно загружена")
 
-    def generate(self, prompt: str, max_new_tokens: int = 240,
-                 temperature: float = 0.72, top_p: float = 0.9,
-                 top_k: int = 40) -> str:
-        sign = self._extract(prompt, r"Знак:\s*([^\.\n]+)", "вашего знака")
+    def generate(
+        self,
+        prompt: str,
+        max_new_tokens: int = 240,
+        temperature: float = 0.82,
+        top_p: float = 0.94,
+        top_k: int = 60,
+    ) -> str:
+        sign = self._extract(prompt, r"Знак:\s*([^\.\n]+)", "неизвестный")
         date = self._format_date(self._extract(
             prompt,
             r"Дата:\s*([0-9]{2}\.[0-9]{2}\.[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})",
             "сегодня",
         ))
-        opening = (
-            "Сегодня вам стоит спокойно разобраться с текущими делами и не "
-            "хвататься за всё сразу."
+        seed = self._seed(sign, date)
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Ты пишешь сюрреалистические абсурдные гороскопы на русском языке. "
+                    "Строго выполняй формат. Максимизируй нелепость и сумбур, сохраняя "
+                    "грамматику и законченность. Не используй готовые цитаты, списки, "
+                    "заголовки или сведения о реальных людях. Не пиши обычные советы "
+                    "про карьеру, успех, цели, саморазвитие или отношения."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Создай уникальный гороскоп для знака {sign} на {date}. Напиши ровно "
+                    "семь законченных предложений. Текст должен быть единым и связным, но "
+                    "каждое предложение обязано соединять причинной связью минимум три "
+                    "семантически несовместимых конкретных предмета, существа, места или "
+                    "физических явления. Причины должны быть заведомо невозможными и комично "
+                    "бессмысленными. Не объясняй метафоры, не возвращайся к нормальной логике, "
+                    "не повторяй формулировки и не упоминай другие знаки. Верни только текст."
+                ),
+            },
+        ]
+        model_prompt = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=False,
+            add_generation_prompt=True,
         )
-        model_prompt = (
-            f"Гороскоп для знака {sign} на {date}.\n"
-            f"{opening} В общении с людьми"
-        )
+
+        candidates: list[str] = []
+        # Seed зависит только от даты и знака. Повтор той же пары воспроизводим,
+        # изменение любого параметра полностью меняет последовательность сэмплирования.
+        for attempt in range(2):
+            torch.manual_seed(seed + attempt)
+            candidates.extend(self._sample_candidates(
+                model_prompt=model_prompt,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+            ))
+            if any(
+                len(self._sentences(text)) >= 6 and self._sign_consistent(text, sign)
+                for text in candidates
+            ):
+                break
+
+        candidates = [
+            text for text in candidates
+            if text and self._sign_consistent(text, sign)
+        ]
+        if not candidates:
+            raise RuntimeError("Модель не вернула ни одного законченного предложения")
+
+        best = max(candidates, key=self._quality_score)
+        body = self._format_body(best)
+        if len(self._sentences(body)) < 4:
+            raise RuntimeError("Модель не смогла сформировать достаточно связный текст")
+        return f"Вот гороскоп на {date} для знака зодиака {sign}\n\n{body}"
+
+    def _sample_candidates(
+        self,
+        model_prompt: str,
+        max_new_tokens: int,
+        temperature: float,
+        top_p: float,
+        top_k: int,
+    ) -> list[str]:
         input_limit = max(64, self.max_context - max_new_tokens)
         inputs = self.tokenizer(
-            model_prompt, return_tensors="pt", truncation=True,
+            model_prompt,
+            return_tensors="pt",
+            truncation=True,
             max_length=input_limit,
         ).to(self.device)
         with torch.inference_mode():
             outputs = self.model.generate(
-                **inputs, max_new_tokens=max_new_tokens, do_sample=True,
-                temperature=temperature, top_p=top_p, top_k=top_k,
-                repetition_penalty=1.18, no_repeat_ngram_size=4,
-                num_return_sequences=3,
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=True,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repetition_penalty=1.16,
+                no_repeat_ngram_size=4,
+                num_return_sequences=1,
                 pad_token_id=self.tokenizer.pad_token_id,
                 eos_token_id=self.tokenizer.eos_token_id,
             )
+
         prompt_size = inputs["input_ids"].shape[1]
-        candidates = [
-            self._clean_text(
-                opening + " В общении с людьми "
-                + self.tokenizer.decode(row[prompt_size:], skip_special_tokens=True)
-            )
+        return [
+            self._clean_text(self.tokenizer.decode(row[prompt_size:], skip_special_tokens=True))
             for row in outputs
         ]
-        candidates = [text for text in candidates if text and self._is_on_topic(text, sign)]
-        if not candidates:
-            return self._fallback(sign, date)
-        best = max(candidates, key=self._quality_score)
-        if self._quality_score(best) < 10 or not self._is_absurd(best):
-            logger.warning("Ответ модели отклонён проверкой качества; используется безопасный шаблон")
-            return self._fallback(sign, date)
-        return self._with_header(best, sign, date)
 
     @staticmethod
-    def _is_on_topic(text: str, expected_sign: str) -> bool:
-        signs = (
-            "овен", "телец", "близнецы", "рак", "лев", "дева", "весы",
-            "скорпион", "стрелец", "козерог", "водолей", "рыбы",
-        )
+    def _seed(sign: str, date: str) -> int:
+        digest = hashlib.sha256(f"{sign.lower()}|{date}".encode("utf-8")).digest()
+        return int.from_bytes(digest[:8], "big") % (2**63 - 1)
+
+    @staticmethod
+    def _sign_consistent(text: str, expected_sign: str) -> bool:
+        patterns = {
+            "овен": r"\b(?:овен|овна|овну|овном|овны|овнов|овнам|овнами|овнах)\b",
+            "телец": r"\b(?:телец|тельца|тельцу|тельцом|тельцы|тельцов|тельцам|тельцами|тельцах)\b",
+            "близнецы": r"\b(?:близнецы|близнецов|близнецам|близнецами|близнецах)\b",
+            "рак": r"\b(?:рак|рака|раку|раком|раке|раки|раков|ракам|раками|раках)\b",
+            "лев": r"\b(?:лев|льва|льву|львом|льве|львы|львов|львам|львами|львах)\b",
+            "дева": r"\b(?:дева|девы|деве|деву|девой|девам|девами|девах)\b",
+            "весы": r"\b(?:весы|весов|весам|весами|весах)\b",
+            "скорпион": r"\bскорпион(?:а|у|ом|е|ы|ов|ам|ами|ах)?\b",
+            "стрелец": r"\b(?:стрелец|стрельца|стрельцу|стрельцом|стрельце|стрельцы|стрельцов|стрельцам|стрельцами|стрельцах)\b",
+            "козерог": r"\bкозерог(?:а|у|ом|е|и|ов|ам|ами|ах)?\b",
+            "водолей": r"\b(?:водолей|водолея|водолею|водолеем|водолее|водолеи|водолеев|водолеям|водолеями|водолеях)\b",
+            "рыбы": r"\b(?:рыбы|рыб|рыбам|рыбами|рыбах)\b",
+        }
         lowered = text.lower()
         expected = expected_sign.lower()
-        return not any(sign in lowered and sign not in expected for sign in signs)
+        return not any(
+            re.search(pattern, lowered)
+            for sign, pattern in patterns.items()
+            if sign != expected
+        )
 
     @staticmethod
     def _extract(text: str, pattern: str, default: str) -> str:
@@ -92,120 +180,45 @@ class RuGPT3Generator:
         value = value.strip().rstrip(".")
         for pattern in ("%d.%m.%Y", "%Y-%m-%d"):
             try:
-                from datetime import datetime
                 return datetime.strptime(value, pattern).strftime("%d.%m.%Y")
             except ValueError:
                 pass
         return value
 
     @staticmethod
-    def _with_header(text: str, sign: str, date: str) -> str:
-        return f"Вот гороскоп на {date} для знака зодиака {sign}\n\n{text}"
-
-    @staticmethod
-    def _is_absurd(text: str) -> bool:
-        markers = (
-            "бур", "метеор", "пингвин", "чайник", "голуб", "кактус",
-            "трактор", "однояйцев", "казахстан", "макарон", "спутник",
-        )
-        return sum(marker in text.lower() for marker in markers) >= 2
-
-    @classmethod
-    def _fallback(cls, sign: str, date: str) -> str:
-        # Одинаковая пара знак+дата даёт стабильный текст, а новая пара — новый.
-        seed = int.from_bytes(
-            hashlib.sha256(f"{sign.lower()}|{date}".encode("utf-8")).digest()[:8],
-            "big",
-        )
-        rng = random.Random(seed)
-        weather = rng.choice((
-            "снежная буря в Казахстане",
-            "локальный муссон над соседним подъездом",
-            "туман из укропа над бухгалтерией",
-            "гроза внутри районного принтера",
-            "южный ветер из отдела потерянных носков",
-        ))
-        consequence = rng.choice((
-            "будет провоцировать метеоризм у представителей семейства однояйцевых",
-            "заставит домашних кактусов потребовать оплачиваемый отпуск",
-            "переведёт голубей на бухгалтерский учёт в килограммах",
-            "нарушит дипломатические отношения между чайником и табуреткой",
-            "включит у ближайших пингвинов режим финансового консультанта",
-        ))
-        office_actor = rng.choice((
-            "внутренний бухгалтер", "карманный нотариус", "дежурный пингвин",
-            "ретроградный чайник", "профсоюз домашних тапочек",
-        ))
-        office_action = rng.choice((
-            "проверяет облака на наличие кассовых чеков",
-            "считает дедлайны в маринованных огурцах",
-            "выдаёт совещаниям справки о несъедобности",
-            "требует у календаря лицензию на вторник",
-            "пересчитывает коллег по количеству запасных пуговиц",
-        ))
-        afternoon = rng.choice((
-            "начнут размножаться почкованием",
-            "объявят себя независимой республикой",
-            "переоденутся в макароны и уйдут на планёрку",
-            "потребуют нотариально заверенный бутерброд",
-            "запишутся в хор спутниковой поликлиники",
-        ))
-        relationship_actor = rng.choice((
-            "холодильник", "левый носок", "кофейный автомат",
-            "шкаф с документами", "лифт между вторым и третьим этажом",
-        ))
-        relationship_action = rng.choice((
-            "перестанет изображать обиженного нотариуса",
-            "вернёт магнитам право на свободное передвижение",
-            "признается, куда исчезают нормальные аргументы",
-            "отменит чрезвычайное положение среди ложек",
-            "подпишет мирный договор с вашим будильником",
-        ))
-        money_costume = rng.choice((
-            "варёной макаронины", "служебного баклажана", "мокрого дирижёра",
-            "квадратного енота", "налогового одуванчика",
-        ))
-        evening_guest = rng.choice((
-            "случайному пингвину", "вежливому трактору", "мыслящему пельменю",
-            "голубю среднего звена", "кактусу с юридическим образованием",
-        ))
-        final_event = rng.choice((
-            "трактор судьбы припаркуется в прихожей и попросит зарядку для левого зеркала",
-            "Луна пришлёт вам счёт за освещение лестничной клетки",
-            "диван назначит себя министром ваших нерешённых вопросов",
-            "чайник потребует алименты на три пакетика ромашки",
-            "календарь откажется признавать среду без письменного разрешения тапочек",
-        ))
-        body = (
-            f"Сегодня вам не рекомендуется без подготовки выходить на улицу, так как {weather} {consequence}. "
-            f"Для знака «{sign}» цифры даты {date} особенно важны: утром {office_actor} {office_action}, и спорить с этим будет дороже трёх воображаемых арбузов. "
-            f"После обеда рабочие задачи {afternoon}, поэтому накройте ежедневник полотенцем и убедительно объясните ближайшему кактусу, кто здесь руководитель. "
-            f"В отношениях наступит ясность, но только после того, как {relationship_actor} {relationship_action} и вернёт здравому смыслу временную регистрацию.\n\n"
-            f"Финансовая удача будет ходить рядом в костюме {money_costume}, хотя доверять ей банковскую карту всё равно не следует из-за ретроградного чайника. "
-            f"К вечеру настроение улучшится благодаря {evening_guest}, который мысленно одобрит ваши решения и отправит служебную телеграмму на спутник районной поликлиники. "
-            f"Главный совет дня прост: сохраняйте серьёзное лицо, даже если {final_event}."
-        )
-        return cls._with_header(body, sign, date)
-
-    @staticmethod
     def _sentences(text: str) -> list[str]:
         normalized = re.sub(r"\s+", " ", text).strip()
-        return [s.strip() for s in re.split(r"(?<=[.!?])\s+", normalized) if s.strip()]
+        return [
+            sentence.strip()
+            for sentence in re.split(r"(?<=[.!?])\s+", normalized)
+            if sentence.strip()
+        ]
 
     @classmethod
     def _clean_text(cls, text: str) -> str:
+        text = html.unescape(text)
         text = re.sub(
-            r"^(?:гороскоп|текст гороскопа|ответ|прогноз)\s*:\s*", "",
-            text.strip(), flags=re.IGNORECASE,
+            r"^(?:гороскоп|текст гороскопа|ответ|прогноз)\s*:\s*",
+            "",
+            text.strip(),
+            flags=re.IGNORECASE,
         )
         text = re.sub(r"(?m)^\s*(?:[-*•]|\d+[.)])\s*", "", text)
         sentences = cls._sentences(text)
-        complete = [s for s in sentences if s[-1:] in ".!?" and len(s.split()) >= 4]
-        selected = (complete or sentences)[:8]
-        if len(selected) < 4:
+        complete = [
+            sentence
+            for sentence in sentences
+            if sentence[-1:] in ".!?" and len(sentence.split()) >= 4
+        ]
+        return " ".join(complete[:7])
+
+    @classmethod
+    def _format_body(cls, text: str) -> str:
+        sentences = cls._sentences(text)[:7]
+        if not sentences:
             return ""
-        middle = max(1, len(selected) // 2)
-        return " ".join(selected[:middle]) + "\n\n" + " ".join(selected[middle:])
+        middle = max(1, len(sentences) // 2)
+        return " ".join(sentences[:middle]) + "\n\n" + " ".join(sentences[middle:])
 
     @classmethod
     def _quality_score(cls, text: str) -> float:
@@ -214,22 +227,11 @@ class RuGPT3Generator:
         if not words:
             return -100
         repeated = sum(count - 1 for count in Counter(words).values() if count > 2)
-        score = 8 - abs(7 - len(sentences)) * 1.5 - repeated * 0.12
-        if any(x in text.lower() for x in ("цели:", "план:", "инструкция:")):
-            score -= 3
-        if any(x in text.lower() for x in (
-            "родился", "окончил", "университет", "институт", "писатель",
-            "биография", "член союза", "история литературы", "интернет-магазин",
-            "астрологический центр", "знак зодиака", "ознакомьтесь с гороскопом",
-            "гороскоп", "зодиак", "поиск по имени", "дата рождения", "учёные",
-            "книжный магазин", "оформить заказ", "скачать", "книга", "интернет",
-            "смерт", "болез", "вред здоровью", "финансовый год", "ближайшие 5 лет",
+        score = 12 - abs(7 - len(sentences)) * 2 - repeated * 0.15
+        if len(set(words)) / len(words) < 0.55:
+            score -= 4
+        if any(marker in text.lower() for marker in (
+            "родился", "окончил", "институт", "биография", "список литературы",
         )):
-            score -= 12
-        if re.search(r"\b(?:19|20)\d{2}\b", text):
-            score -= 10
-        topical = ("дел", "общен", "настроен", "совет", "план", "разговор")
-        score += sum(0.6 for marker in topical if marker in text.lower())
-        if "\n\n" in text:
-            score += 1
+            score -= 8
         return score
