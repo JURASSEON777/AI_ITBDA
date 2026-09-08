@@ -26,7 +26,11 @@ class RuGPT3Generator:
                  temperature: float = 0.72, top_p: float = 0.9,
                  top_k: int = 40) -> str:
         sign = self._extract(prompt, r"Знак:\s*([^\.\n]+)", "вашего знака")
-        date = self._extract(prompt, r"Дата:\s*([0-9-]+)", "сегодня")
+        date = self._format_date(self._extract(
+            prompt,
+            r"Дата:\s*([0-9]{2}\.[0-9]{2}\.[0-9]{4}|[0-9]{4}-[0-9]{2}-[0-9]{2})",
+            "сегодня",
+        ))
         opening = (
             "Сегодня вам стоит спокойно разобраться с текущими делами и не "
             "хвататься за всё сразу."
@@ -59,12 +63,12 @@ class RuGPT3Generator:
         ]
         candidates = [text for text in candidates if text and self._is_on_topic(text, sign)]
         if not candidates:
-            return self._fallback(sign)
+            return self._fallback(sign, date)
         best = max(candidates, key=self._quality_score)
-        if self._quality_score(best) < 10:
+        if self._quality_score(best) < 10 or not self._is_absurd(best):
             logger.warning("Ответ модели отклонён проверкой качества; используется безопасный шаблон")
-            return self._fallback(sign)
-        return best
+            return self._fallback(sign, date)
+        return self._with_header(best, sign, date)
 
     @staticmethod
     def _is_on_topic(text: str, expected_sign: str) -> bool:
@@ -82,16 +86,40 @@ class RuGPT3Generator:
         return match.group(1).strip() if match else default
 
     @staticmethod
-    def _fallback(sign: str) -> str:
-        return (
-            "Сегодня вам стоит спокойно разобраться с текущими делами и не хвататься за всё сразу. "
-            "Утром выберите одну важную задачу и доведите её до результата, прежде чем обещать что-то ещё. "
-            "Вам особенно полезно проверить факты: уверенный тон окружающих не делает их правыми. "
-            "В разговоре с близкими лучше задать прямой вопрос, чем строить догадки и потом обижаться на собственную версию событий.\n\n"
-            "После обеда возможна небольшая накладка в планах, но она решится быстрее без спешки и драматических жестов. "
-            "К вечеру настроение станет легче, если оставить телефону хотя бы полчаса тишины. "
-            "Главный совет дня прост: не пытайтесь героически исправить всё вокруг, пока ваши собственные дела терпеливо ждут внимания."
+    def _format_date(value: str) -> str:
+        value = value.strip().rstrip(".")
+        for pattern in ("%d.%m.%Y", "%Y-%m-%d"):
+            try:
+                from datetime import datetime
+                return datetime.strptime(value, pattern).strftime("%d.%m.%Y")
+            except ValueError:
+                pass
+        return value
+
+    @staticmethod
+    def _with_header(text: str, sign: str, date: str) -> str:
+        return f"Вот гороскоп на {date} для знака зодиака {sign}\n\n{text}"
+
+    @staticmethod
+    def _is_absurd(text: str) -> bool:
+        markers = (
+            "бур", "метеор", "пингвин", "чайник", "голуб", "кактус",
+            "трактор", "однояйцев", "казахстан", "макарон", "спутник",
         )
+        return sum(marker in text.lower() for marker in markers) >= 2
+
+    @classmethod
+    def _fallback(cls, sign: str, date: str) -> str:
+        body = (
+            "Сегодня вам не рекомендуется выходить на улицу, так как снежная буря в Казахстане будет провоцировать метеоризм у представителей семейства однояйцевых. "
+            "Утренние переговоры пройдут успешно, если собеседник не заметит, что ваш внутренний бухгалтер снова считает голубей в килограммах и требует чек у каждого облака. "
+            "После обеда рабочие задачи начнут размножаться почкованием, поэтому накройте ежедневник полотенцем и убедительно объясните ближайшему кактусу, кто здесь руководитель. "
+            "В отношениях наступит ясность, но только после того, как холодильник перестанет изображать обиженного нотариуса и вернёт магнитам право на свободное передвижение.\n\n"
+            "Финансовая удача будет ходить рядом в костюме варёной макаронины, хотя доверять ей банковскую карту всё равно не следует из-за ретроградного чайника. "
+            "К вечеру настроение улучшится благодаря случайному пингвину, который мысленно одобрит ваши решения и отправит служебную телеграмму на спутник районной поликлиники. "
+            "Главный совет дня прост: сохраняйте серьёзное лицо, даже если трактор судьбы припаркуется в прихожей и попросит зарядку для левого зеркала."
+        )
+        return cls._with_header(body, sign, date)
 
     @staticmethod
     def _sentences(text: str) -> list[str]:
