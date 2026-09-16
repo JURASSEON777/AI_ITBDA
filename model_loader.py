@@ -7,9 +7,17 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from llama_cpp import Llama
+from llama_cpp import Llama, LlamaGrammar
 
 logger = logging.getLogger(__name__)
+
+# Restrict the output format, not the model-generated events or vocabulary.
+FORECAST_GRAMMAR = r'''
+root ::= sentence "\n" sentence "\n" sentence "\n" sentence
+sentence ::= address (" " word ","?){6,10} " " word "."
+address ::= "Вы" | "Вам" | "Вас" | "Ваш" | "Ваша" | "Ваше" | "Ваши"
+word ::= [а-яёА-ЯЁ]+ ("-" [а-яёА-ЯЁ]+)?
+'''
 
 
 class RuGPT3Generator:
@@ -73,16 +81,22 @@ class RuGPT3Generator:
             {
                 "role": "user",
                 "content": (
-                    f"Для знака {sign} на {date} придумай семь самостоятельных прогнозов. "
+                    f"Для знака {sign} на {date} придумай ровно четыре самостоятельных предложения-прогноза. "
+                    "В каждом предложении от 8 до 12 слов, одна простая мысль. Всего не более 48 слов. "
                     "Каждое предложение должно предсказывать будущее и содержать глагол "
                     "будущего времени. Не описывай уже произошедшие события. "
                     "Каждый прогноз напрямую сообщает читателю, что необычного произойдёт "
                     "с ним или что ему стоит сделать. Обращайся к читателю словами «вы», "
-                    "«вам», «вас» или «ваш» минимум в пяти предложениях. В каждом прогнозе "
+                    "«вам», «вас» или «ваш» в каждом предложении. В каждом прогнозе "
                     "обязательно упоминай конкретный предмет, животное или место и одно "
                     "странное, слегка невозможное событие. Сохраняй понятный смысл, умеренный "
                     "юмор и грамотность. Не повторяй предметы, действия и начала предложений. "
-                    "Не связывай прогнозы общим сюжетом. Не называй дату и знак."
+                    "Каждое предложение — отдельная ситуация: новые предметы, персонажи, место и действие. "
+                    "Не продолжай предыдущую ситуацию, не возвращай её персонажей и предметы. "
+                    "Не используй ссылки на предыдущие предложения: «он», «она», «это», «затем», «после этого». "
+                    "Каждое предложение должно быть понятно отдельно и в любом порядке. "
+                    "Не называй дату и знак. Напиши только четыре предложения, каждое на отдельной строке, "
+                    "без списка, вступления, рассуждений и пояснений."
                 ),
             },
         ]
@@ -90,7 +104,7 @@ class RuGPT3Generator:
         candidates: list[str] = []
         # Seed зависит только от даты и знака. Повтор той же пары воспроизводим,
         # изменение любого параметра полностью меняет последовательность сэмплирования.
-        for attempt in range(1):
+        for attempt in range(2):
             candidates.extend(self._sample_candidates(
                 messages=messages,
                 max_new_tokens=max_new_tokens,
@@ -100,24 +114,22 @@ class RuGPT3Generator:
                 top_k=top_k,
             ))
             if any(
-                len(self._sentences(text)) >= 6
-                and self._sign_consistent(text, sign)
-                and self._quality_score(text) >= 15
+                self._is_target_answer(text)
                 for text in candidates
             ):
                 break
 
         candidates = [
             text for text in candidates
-            if text and self._sign_consistent(text, sign)
+            if self._is_target_answer(text)
         ]
         if not candidates:
             raise RuntimeError("Модель не вернула ни одного законченного предложения")
 
-        best = max(candidates, key=self._quality_score)
+        best = candidates[0]
         body = self._format_body(best)
-        if len(self._sentences(body)) < 4:
-            raise RuntimeError("Модель не смогла сформировать достаточно связный текст")
+        if len(self._sentences(body)) != 4:
+            raise RuntimeError("Модель не смогла сформировать четыре законченных прогноза")
         return f"Вот гороскоп на {date} для знака зодиака {sign}\n\n{body}"
 
     def _sample_candidates(
@@ -139,11 +151,35 @@ class RuGPT3Generator:
             top_k=top_k,
             repeat_penalty=1.16,
             seed=seed,
+            grammar=LlamaGrammar.from_string(FORECAST_GRAMMAR, verbose=False),
         )
         content = result["choices"][0]["message"]["content"]
         if not isinstance(content, str):
             raise RuntimeError("Модель вернула ответ неизвестного формата")
-        return [self._clean_text(content)]
+        if result["choices"][0].get("finish_reason") == "length":
+            logger.warning("Incomplete forecast: token limit reached")
+            return []
+        return [content.strip()]
+
+    @classmethod
+    def _is_target_answer(cls, text: str) -> bool:
+        sentences = cls._sentences(text)
+        if len(sentences) != 4:
+            return False
+        if len({s.casefold() for s in sentences}) != 4:
+            return False
+        for sentence in sentences:
+            if not re.fullmatch(
+                r"(?:Вы|Вам|Вас|Ваш|Ваша|Ваше|Ваши)"
+                r"(?: [а-яёА-ЯЁ]+(?:-[а-яёА-ЯЁ]+)?,?){7,11}\.", sentence
+            ):
+                return False
+            if sentence.endswith(",.") or re.search(
+                r"\b(?:гороскоп|прогноз|предложени[еяй]|инструкци[яию]|"
+                r"нейросеть|языковая модель|после этого|затем)\b", sentence, re.I
+            ):
+                return False
+        return True
 
     @staticmethod
     def _seed(sign: str, date: str) -> int:
@@ -214,11 +250,11 @@ class RuGPT3Generator:
             for sentence in sentences
             if sentence[-1:] in ".!?" and len(sentence.split()) >= 4
         ]
-        return " ".join(complete[:7])
+        return " ".join(complete[:4])
 
     @classmethod
     def _format_body(cls, text: str) -> str:
-        sentences = cls._sentences(text)[:7]
+        sentences = cls._sentences(text)[:4]
         if not sentences:
             return ""
         middle = max(1, len(sentences) // 2)
@@ -237,7 +273,7 @@ class RuGPT3Generator:
             lowered,
         ))
         agreement_errors = len(re.findall(r"\bвы\b[^.!?]{0,60}\b\w+(?:ются|ятся)\b", lowered))
-        score = 12 + min(direct_count, 7) - agreement_errors * 10 - abs(7 - len(sentences)) * 2 - repeated * 0.15
+        score = 12 + min(direct_count, 4) - agreement_errors * 10 - abs(4 - len(sentences)) * 2 - repeated * 0.15
         if len(set(words)) / len(words) < 0.55:
             score -= 4
         if re.search(r"[a-z]", lowered):
